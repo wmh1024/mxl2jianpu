@@ -9,7 +9,9 @@
     crop     <pdf> -p N --box ...        crop one region, enlarged
     review-bars <score> --expect ...     which bars disagree with the metre
     repair   <score> -o <out> [...]      apply repairs
-    convert  <score> -o <dir> --stem X   render jianpu and jianpu+staff PDFs
+    convert  <score> -o <dir> --stem X   both products: plain jianpu, and the
+                                          comparison (original staff when
+                                          --source/--transcription allow it)
     review   <new_dir> <old_dir> -o <d>  mark the differences between versions
     build    <score> -o <out> [...]      diagnose, repair, convert in one go
     tools                                show the external tools found
@@ -167,6 +169,32 @@ def cmd_repair(args) -> int:
     return 0
 
 
+def _render(args, score, out):
+    data = None
+    if getattr(args, 'transcription', None):
+        from . import transcription as tr
+        data = tr.load(args.transcription)
+        problems = tr.hard_problems(tr.validate(data))
+        if problems:
+            _print_problems(problems, 'the transcription does not validate, '
+                                      'so it cannot anchor a comparison:')
+            return None
+    try:
+        made = pipeline.render_version(
+            score, Path(out), args.stem, outputs=args.outputs,
+            source=getattr(args, 'source', None), transcription=data)
+    except (ValueError, RuntimeError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return None
+    for k, v in made.items():
+        print(f'{k:<13} {v}')
+    if made.get('compare_kind') == 're-engraved':
+        print('\nThe comparison staff was re-engraved from the same numbers, '
+              'so it cannot check them. Pass --source <original.pdf> '
+              '--transcription <json with layout> to keep the original.')
+    return made
+
+
 def cmd_convert(args) -> int:
     from . import validation
     score = mx.read_score(args.score)
@@ -177,10 +205,7 @@ def cmd_convert(args) -> int:
               'Engraving it anyway would produce a tidy-looking wrong score.',
               file=sys.stderr)
         return 1
-    made = pipeline.render_version(score, Path(args.output), args.stem)
-    for k, v in made.items():
-        print(f'{k:<12} {v}')
-    return 0
+    return 0 if _render(args, score, args.output) else 1
 
 
 def cmd_review(args) -> int:
@@ -223,9 +248,8 @@ def cmd_build(args) -> int:
         print('\n'.join(gate), file=sys.stderr)
         return 1
 
-    made = pipeline.render_version(score, out, args.stem)
-    for k, v in made.items():
-        print(f'{k:<12} {v}')
+    if _render(args, score, out) is None:
+        return 1
 
     # a conversion is only trustworthy when the bar check passes; report it
     # here so nobody has to remember to run the script separately
@@ -449,6 +473,19 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument('--no-uniform', action='store_true')
         sp.add_argument('--no-renumber', action='store_true')
 
+
+    def add_product_args(sp):
+        sp.add_argument('--outputs', choices=('both', 'jianpu', 'compare'),
+                        default='both',
+                        help='which products to write (default both: '
+                             '<stem>.jianpu.pdf and <stem>.staff.pdf)')
+        sp.add_argument('--source',
+                        help='the original PDF, to keep its staff in the '
+                             'comparison; needs --transcription')
+        sp.add_argument('--transcription',
+                        help='transcription JSON whose layout says where '
+                             'each system sits in --source')
+
     r = sub.add_parser('repair', help='apply repairs and write a MusicXML file')
     r.add_argument('score')
     r.add_argument('-o', '--output', required=True)
@@ -459,6 +496,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('score')
     c.add_argument('-o', '--output', required=True)
     c.add_argument('--stem', default='score')
+    add_product_args(c)
     c.set_defaults(func=cmd_convert)
 
     v = sub.add_parser('review', help='mark the differences between two versions')
@@ -473,6 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument('-o', '--output', required=True)
     b.add_argument('--stem', default='score')
     b.add_argument('-v', '--verbose', action='store_true')
+    add_product_args(b)
     add_plan_args(b)
     b.set_defaults(func=cmd_build)
 
