@@ -48,6 +48,7 @@ class NoteMarks:
     slur_stop: bool = False
     tie_start: bool = False
     tie_stop: bool = False
+    tremolo: bool = False
 
     def tokens_start(self) -> list[str]:
         """Tokens that go before the note."""
@@ -102,6 +103,13 @@ def marks_of(note: ET.Element) -> NoteMarks:
                 m.slur_start = True
             elif s.get('type') == 'stop':
                 m.slur_stop = True
+        # jianpu-ly spells every tremolo '///', so the MusicXML slash
+        # count and the single/start/stop distinction collapse into one
+        # mark; a start/stop pair marks both notes rather than dropping
+        # the second one silently.
+        for orn in notations.findall('ornaments'):
+            if orn.find('tremolo') is not None:
+                m.tremolo = True
     for t in note.findall('tie'):
         if t.get('type') == 'start':
             m.tie_start = True

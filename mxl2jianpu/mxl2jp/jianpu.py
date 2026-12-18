@@ -146,46 +146,49 @@ def rest_tokens(beats: float) -> list[str]:
     read ``0 -`` and a whole-bar rest reads ``0 - - -``.  Anything that does
     not land on a beat boundary is split into exact note values first, so a
     half-beat remainder becomes ``q0`` rather than being rounded away.
+
+    Whole beats come first: 3.5 beats is ``0 - - q0``, never the greedy
+    short-value split ``q0. q0. 0 -``, which no player reads as written.
     """
     out: list[str] = []
     rem = round(beats, 6)
     while rem > 1e-6:
-        # a whole number of beats is written as 0 followed by dashes; a dotted
-        # value is only used when the remainder genuinely needs it
-        whole = int(rem)
-        if whole >= 1 and abs(rem - whole) < 1e-6:
+        if abs(rem - 1.5) < 1e-6:
+            out.append('0.')
+            break
+        if rem >= 1.0:
+            whole = int(rem)
             out.append('0')
             out.extend(['-'] * (whole - 1))
-            rem = 0.0
+            rem = round(rem - whole, 6)
             continue
-        ty, dots = dur_lookup(rem)
-        if ty is not None and not DURATION_PREFIX.get(ty, ''):
-            out.append('0' + ('.' if dots else ''))
-            rem = 0.0
-            continue
-        # shorter values take a duration letter and no dash
-        chunk = None
-        for value, ty2, dots2 in DURATION_TABLE:
-            if value <= rem + 1e-9 and DURATION_PREFIX.get(ty2, ''):
-                chunk = (value, ty2, dots2)
+        # under one beat: the largest writable short value that fits
+        for value, ty, dots in DURATION_TABLE:
+            if value <= rem + 1e-9 and DURATION_PREFIX.get(ty, ''):
+                out.append(DURATION_PREFIX[ty] + '0' + ('.' if dots else ''))
+                rem = round(rem - value, 6)
                 break
-        if chunk is None:
-            # only a beat-or-longer value is left
-            chunk = (rem, None, 0)
-        value, ty2, dots2 = chunk
-        if ty2 is None:
-            whole = int(round(value))
-            out.append('0')
-            out.extend(['-'] * max(0, whole - 1))
         else:
-            out.append(DURATION_PREFIX.get(ty2, '') + '0' + ('.' if dots2 else ''))
-        rem = round(rem - value, 6)
+            if rem >= 0.0625 - 1e-9:
+                out.append('h0')
+                rem = round(rem - 0.0625, 6)
+            else:
+                # a scrap shorter than a 64th (tuplet residue) cannot be
+                # written; dropping it beats inventing a whole beat
+                break
     return out
 
 
 def rest_token(beats: float) -> str:
     ty, dots = dur_lookup(beats)
     return DURATION_PREFIX.get(ty or '', '') + '0' + ('.' if dots else '')
+
+
+def _with_tremolo(tok: str) -> str:
+    """Attach jianpu-ly's tremolo spelling, before a trailing dot."""
+    if '///' in tok:
+        return tok
+    return tok[:-1] + '///.' if tok.endswith('.') else tok + '///'
 
 
 @dataclass
@@ -256,16 +259,21 @@ def bars_to_jianpu(score, octaves_before: bool = True) -> list[BarTokens]:
 
             if len(group) > 1:
                 tok, dashes = chord_token(group, fifths, octaves_before)
-                marks = marks_of(group[0].element)
             else:
                 tok, dashes = note_token(group[0], fifths, octaves_before)
-                marks = marks_of(group[0].element)
+            group_marks = [marks_of(e.element) for e in group]
+            marks = group_marks[0]
+            if any(m.tremolo for m in group_marks):
+                tok = _with_tremolo(tok)
 
             # a note starting inside a still-sounding one is a chord tone of it
             if onset < cursor - 1e-6 and tokens and not _is_rest_token(tokens[-1]):
                 prev = tokens[-1]
                 pref, body = _split_prefix(prev)
                 extra_pref, extra_body = _split_prefix(tok)
+                # jianpu-ly strips only the first '///' in a token
+                if '///' in body:
+                    extra_body = extra_body.replace('///', '', 1)
                 dots = '.' if body.endswith('.') else ''
                 tokens[-1] = pref + body.rstrip('.') + extra_body.rstrip('.') + dots
                 continue

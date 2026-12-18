@@ -20,7 +20,7 @@ NO_TIME_PREFIX = ('\\', '^', '_', 'Fr=', 'R*')
 NO_TIME_EXACT = {'(', ')', '~', '|', '[', ']', '{', '}', 'R{'}
 DIRECTIVE = re.compile(r'^-?\d+=\d+$|^\d+/\d+$')
 # a note token: optional duration letter, then figures with octave/accidental
-NOTE = re.compile(r"^[sqdh]?[,']*[#b]?[0-9][0-9,.'#b]*$")
+NOTE = re.compile(r"^[sqdh]?[,']*[#b]?[0-9][0-9,'#b]*(?:///)?\.?$")
 # a bare word such as letterA, Fine, DC
 WORD = re.compile(r'^[A-Za-z]+$')
 
