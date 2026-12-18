@@ -1,5 +1,9 @@
 """Command line for mxl2jianpu.
 
+    probe    <pdf>                       which input route fits this PDF
+    vector   <pdf> -o <out>              B1: read glyph coordinates out of a vector PDF
+    transcribe <json> -o <out>           B2: turn a bar-by-bar transcription into MusicXML
+    check    <score>                     the bar-length gate, on its own
     diagnose <score>                     report OMR defects
     pages    <pdf> -o <dir>              render the printed pages for looking at
     crop     <pdf> -p N --box ...        crop one region, enlarged
@@ -164,7 +168,15 @@ def cmd_repair(args) -> int:
 
 
 def cmd_convert(args) -> int:
+    from . import validation
     score = mx.read_score(args.score)
+    gate = validation.gate(score, args.score)
+    if gate:
+        print('\n'.join(gate), file=sys.stderr)
+        print('Repair it first (route A), or fix the transcription. '
+              'Engraving it anyway would produce a tidy-looking wrong score.',
+              file=sys.stderr)
+        return 1
     made = pipeline.render_version(score, Path(args.output), args.stem)
     for k, v in made.items():
         print(f'{k:<12} {v}')
@@ -205,6 +217,12 @@ def cmd_build(args) -> int:
     repair.save(score, fixed)
     print(f'repaired -> {fixed}')
 
+    from . import validation
+    gate = validation.gate(score, 'repaired score')
+    if gate:
+        print('\n'.join(gate), file=sys.stderr)
+        return 1
+
     made = pipeline.render_version(score, out, args.stem)
     for k, v in made.items():
         print(f'{k:<12} {v}')
@@ -220,6 +238,155 @@ def cmd_build(args) -> int:
     else:
         print(f'\nbar check: all {len(bars)} bars fill their time signature.')
     return 0 if not off else 1
+
+def _print_problems(problems: list[str], heading: str) -> None:
+    print(heading, file=sys.stderr)
+    for p in problems[:20]:
+        print(f'  {p}', file=sys.stderr)
+    if len(problems) > 20:
+        print(f'  … and {len(problems) - 20} more', file=sys.stderr)
+
+
+def _evidence_for(args, required: list[str], out_dir: Path | None):
+    """The same evidence rule the OCR route lives under, for stated changes."""
+    log = audit.ChangeLog()
+    for raw in getattr(args, 'evidence', None) or []:
+        parts = raw.split('=', 3)
+        if len(parts) < 4:
+            raise SystemExit(
+                f'bad --evidence {raw!r}; want TYPE=BARS=PAGE=WHAT THE PAGE SHOWS')
+        kind, bars, page, seen = parts
+        log.add(kind=kind, bars=audit.parse_bar_spec(bars),
+                page=int(page), seen=seen)
+    missing = [b for b in required if b not in log.bars_touched()]
+    if missing:
+        raise SystemExit(
+            'these stated changes have no --evidence entry: '
+            + ', '.join(missing[:12])
+            + '\nAdd --evidence TYPE=BARS=PAGE=WHAT, describing what the '
+              'printed page shows. A metre the parser could not see has to '
+              'come from someone who looked.')
+    if out_dir is not None and len(log):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f'change log -> {log.to_json(out_dir / "changes.json")}')
+    return log
+
+
+def cmd_probe(args) -> int:
+    from . import vector
+    try:
+        result = vector.probe(vector.extract(args.pdf))
+    except vector.Unsupported as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(f'file      : {args.pdf}')
+    print(f'kind      : {result["kind"]}')
+    print(f'pages     : {result["pages"]}, staves {result["staves"]} '
+          f'{result["staves_per_page"]}')
+    print(f'music font: {result["music_fonts"] or "(none)"}')
+    print(f'images    : page coverage {result["image_coverage"]}')
+    if result['creator']:
+        print(f'creator   : {result["creator"]}')
+    print(f'\nroute {result["route"]}: {result["advice"]}')
+    return 0
+
+
+def _finish_transcription(data: dict, output: str | None,
+                          allow_uncertain: bool, what: str) -> int:
+    from . import transcription as tr, validation
+    problems = tr.validate(data)
+    hard, uncertain = tr.hard_problems(problems), tr.uncertain_problems(problems)
+    for warning in data.get('warnings') or []:
+        print(f'warning: {warning}')
+    stats = tr.summary(data)
+    print(f'{what}: {stats["bars"]} bars, {stats["events"]} events, '
+          f'{stats["noteheads"]} noteheads, {stats["rests"]} rests, '
+          f'{stats["tremolos"]} tremolos')
+    if hard:
+        _print_problems(
+            hard, f'\n{len(hard)} problem(s), so no MusicXML was written. '
+                  f'A whole section off by the same amount usually means '
+                  f'the metre changed where the input did not say so — '
+                  f'look at those bars on the page, then state it with '
+                  f'--time-change and --evidence.')
+        return 1
+    if uncertain and not allow_uncertain:
+        _print_problems(
+            uncertain, '\nUnresolved readings, so no MusicXML was written. '
+                       'Resolve them against the page, or pass '
+                       '--allow-uncertain and say so in the report.')
+        return 1
+    if uncertain:
+        _print_problems(uncertain, '\nAccepted as uncertain (--allow-uncertain):')
+    print(f'bar check: all {stats["bars"]} bars fill their time signature '
+          f'exactly.')
+    if output:
+        score = tr.to_musicxml(data)
+        gate = validation.gate(score, 'generated MusicXML')
+        if gate:
+            print('\n'.join(gate), file=sys.stderr)
+            return 1
+        out = Path(output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        repair.save(score, out)
+        print(f'wrote {out}')
+        print('Next: `diagnose` it if you like, then `convert` it. The '
+              'bar check proves the arithmetic, not the pitches — compare '
+              'the engraved staff against the original page before '
+              'calling it done.')
+    return 0
+
+
+def cmd_vector(args) -> int:
+    from . import transcription as tr, vector
+    time_changes, key_changes, required = {}, {}, []
+    for item in args.time_change or []:
+        bar, sig = item.split('=', 1)
+        a, b = sig.split('/')
+        time_changes[int(bar)] = (int(a), int(b))
+        required.append(str(int(bar)))
+    for item in args.key_change or []:
+        bar, fifths = item.split('=', 1)
+        key_changes[int(bar)] = int(fifths)
+        required.append(str(int(bar)))
+    out = Path(args.output) if args.output else None
+    _evidence_for(args, required, out.parent if out else None)
+    try:
+        data = vector.parse(vector.extract(args.pdf),
+                            time_changes=time_changes, key_changes=key_changes,
+                            title=args.title or '', composer=args.composer or '',
+                            part=args.part or '')
+    except vector.Unsupported as exc:
+        print(f'unsupported: {exc}', file=sys.stderr)
+        return 2
+    if args.json:
+        print(f'transcription -> {tr.save(data, args.json)}')
+    return _finish_transcription(data, args.output, False, 'vector parse')
+
+
+def cmd_transcribe(args) -> int:
+    from . import transcription as tr
+    try:
+        data = tr.load(args.input)
+    except (tr.TranscriptionError, FileNotFoundError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    return _finish_transcription(data, None if args.check_only else args.output,
+                                 args.allow_uncertain, 'transcription')
+
+
+def cmd_check(args) -> int:
+    from . import validation
+    problems, bars = validation.check_file(args.score)
+    if problems:
+        _print_problems(problems, f'{args.score}: {len(problems)} bar(s) '
+                                  f'do not fill their time signature.')
+        return 1
+    print(f'bar check: all {bars} bars fill their time signature exactly.')
+    return 0
 
 
 def cmd_tools(args) -> int:
@@ -308,6 +475,38 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument('-v', '--verbose', action='store_true')
     add_plan_args(b)
     b.set_defaults(func=cmd_build)
+
+    pr = sub.add_parser('probe', help='say whether a PDF is vector or scanned, and which route fits')
+    pr.add_argument('pdf')
+    pr.add_argument('--json', action='store_true', help='machine-readable output')
+    pr.set_defaults(func=cmd_probe)
+
+    vc = sub.add_parser('vector', help='B1: parse a Sibelius vector PDF by glyph coordinates')
+    vc.add_argument('pdf')
+    vc.add_argument('-o', '--output', help='MusicXML to write')
+    vc.add_argument('--json', help='also write the transcription JSON (written even when the bar check fails, so you can inspect it)')
+    vc.add_argument('--title'); vc.add_argument('--composer')
+    vc.add_argument('--part', help='part name, as printed')
+    vc.add_argument('--time-change', action='append',
+                    help='BAR=beats/beat-type for a metre the PDF does not print; repeatable, needs --evidence')
+    vc.add_argument('--key-change', action='append',
+                    help='BAR=FIFTHS for a key the PDF does not print; repeatable, needs --evidence')
+    vc.add_argument('--evidence', action='append',
+                    help='TYPE=BARS=PAGE=WHAT THE PAGE SHOWS; repeatable')
+    vc.set_defaults(func=cmd_vector)
+
+    tc = sub.add_parser('transcribe', help='B2: validate a transcription JSON and write MusicXML')
+    tc.add_argument('input')
+    tc.add_argument('-o', '--output', help='MusicXML to write')
+    tc.add_argument('--check-only', action='store_true',
+                    help='validate and report, write nothing')
+    tc.add_argument('--allow-uncertain', action='store_true',
+                    help='proceed despite unresolved readings; they are still printed')
+    tc.set_defaults(func=cmd_transcribe)
+
+    ck = sub.add_parser('check', help='check that every bar fills its time signature exactly')
+    ck.add_argument('score')
+    ck.set_defaults(func=cmd_check)
 
     t = sub.add_parser('tools', help='show which external tools were found')
     t.set_defaults(func=cmd_tools)
