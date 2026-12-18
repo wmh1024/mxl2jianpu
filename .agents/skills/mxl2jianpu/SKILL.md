@@ -73,8 +73,16 @@ where the pitches are, so the parser measures instead of recognising.
 python mxl2jianpu/run.py pages score.pdf -o look --dpi 200
 python mxl2jianpu/run.py vector score.pdf -o work/score.musicxml `
     --json work/score.json --title 曲名 --composer 作曲 --part 乐器
-python mxl2jianpu/run.py convert work/score.musicxml -o out --stem 曲名
+python mxl2jianpu/run.py convert work/score.musicxml -o out --stem 曲名 `
+    --source score.pdf --transcription work/score.json
 ```
+
+`convert` writes both products by default: `曲名.jianpu.pdf`, and
+`曲名.staff.pdf` with the original systems clipped whole and the jianpu
+under each note. That second one only exists because you passed `--source`
+and the transcription; without them the comparison staff is re-engraved
+from the same numbers and checks nothing. Report the `compare_kind` the
+command prints.
 
 Look at the first page before you parse: the title, composer and instrument
 come from the printed header, and the parser will not guess them from the
@@ -140,7 +148,13 @@ python mxl2jianpu/run.py crop score.pdf -p 2 --box 0.04,0.30,0.97,0.42 `
 ```
 
 Crop the whole system with a little air above and below, so dynamics and
-ledger lines stay in frame. A dense system is better as two overlapping
+ledger lines stay in frame. While the crop box is in front of you, record
+it in the JSON's `layout`, with each barline's x as a fraction of the page
+and `music_x0` where the first note could be, past the clef and key. That
+half-minute per system is what buys a comparison PDF with the original
+scan in it, barlines exact; without a layout the comparison can only be
+re-engraved from your own reading, which agrees with itself perfectly and
+checks nothing. Do not invent per-note positions you did not measure. A dense system is better as two overlapping
 halves than as one unreadable strip. Name crops by page and system, and
 never transcribe from the full-page thumbnail.
 
@@ -193,8 +207,9 @@ more than a clean-looking score with three invented notes.
 
 Duration validation proves arithmetic and nothing else. Reading E for F,
 dropping a sharp, or shifting a passage an octave all leave every bar full.
-So after `convert`, put the engraved staff beside the original and go
-system by system, paying attention to accidentals, octave dots, ledger
+So after `convert --source score.pdf --transcription work/score.json`, read
+the comparison PDF itself — the original system is already in it, with your
+jianpu under the barlines — and go system by system, paying attention to accidentals, octave dots, ledger
 lines, and repeated passages — the place where a model most often copies
 the bar it saw a minute ago instead of reading the one in front of it.
 

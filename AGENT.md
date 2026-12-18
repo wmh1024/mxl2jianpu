@@ -127,7 +127,7 @@ python mxl2jianpu/run.py probe score.pdf
 python mxl2jianpu/run.py pages score.pdf -o look --dpi 200   # 先看标题栏
 python mxl2jianpu/run.py vector score.pdf -o work/score.musicxml `
     --json work/score.json --title 曲名 --composer 作曲 --part 乐器
-python mxl2jianpu/run.py convert work/score.musicxml -o out --stem 曲名
+python mxl2jianpu/run.py convert work/score.musicxml -o out --stem 曲名 --source score.pdf --transcription work/score.json
 ```
 
 标题、作曲、乐器名来自谱面，解析器不会去猜文本。谱面没有就留空，不要拿文件名当曲名。
@@ -200,7 +200,7 @@ python mxl2jianpu/run.py check out/曲名.musicxml
 python mxl2jianpu/scripts/verify_pitches.py score.mxl out/曲名.musicxml   # 只有 A
 ```
 
-**逐页对照。** 打开 `out/曲名.staff.pdf` 和原谱，逐页比对：拍号和调号变化的位置、
+**逐页对照。** 对照版里已经裁了原谱（给了 `--source` 时），打开 `out/曲名.staff.pdf` 逐行比对上下两行；`compare_kind` 是 `re-engraved` 时它证明不了任何事，要另外拿原谱并排看。重点：拍号和调号变化的位置、
 八度点方向、变音记号、和弦有没有丢音、标题栏文字。这一步不能省。
 整体偏一个八度的错误在文本里看不出来，两页并排一眼就能看见。
 B2 还要特别看重复段落——模型很容易把「看起来一样」的两段抄成一样的。

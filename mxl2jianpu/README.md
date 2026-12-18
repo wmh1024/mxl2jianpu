@@ -258,10 +258,25 @@ python mxl2jianpu/run.py repair score.mxl -o fixed.musicxml `
 ### 5. 渲染
 
 ```powershell
-python mxl2jianpu/run.py convert fixed.musicxml -o out --stem 曲名
+python mxl2jianpu/run.py convert fixed.musicxml -o out --stem 曲名 `
+    --source score.pdf --transcription work/score.json
 ```
 
-得到 `曲名.jianpu.pdf`（纯简谱）和 `曲名.staff.pdf`（加 `WithStaff` 的对照版）。
+默认一次出两个产物：`曲名.jianpu.pdf`（纯简谱）和 `曲名.staff.pdf`（对照版），
+`--outputs jianpu|compare` 可以只要一个，`build` 同理。
+
+对照版能做到哪一等，取决于输入路线量到了什么，命令会把 `compare_kind` 打出来：
+
+| `compare_kind` | 什么时候 | 对照版里是什么 |
+|---|---|---|
+| `note-aligned` | B1，`layout` 里有每个音符的位置 | 原谱整行裁切，简谱逐音写在音符下面 |
+| `bar-aligned` | B2 记录了系统框和小节线（页面分数坐标） | 原谱整行裁切，小节线对齐，小节内按时值排 |
+| `re-engraved` | 没给 `--source`，或路线 A 只有 MusicXML | `WithStaff` 重排的五线谱，标题注明「非原稿」 |
+
+`layout` 的写法在 `mxl2jp/transcription.py` 开头。两个要点：系统的 `box` 要在谱表
+上下留足余量（力度在下面很远，速度和排练号在上面），第一小节给 `music_x0` 标出
+谱号调号之后音乐真正开始的地方。版面没覆盖全部小节、或某个小节的 `events` 个数
+和转录对不上，工具都会拒绝——半测量的坐标会把数字对到错误的音上。
 
 ### 6. 出对比版
 

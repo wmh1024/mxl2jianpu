@@ -12,7 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mxl2jp import jianpu, musicxml as mx, pipeline, transcription as tr  # noqa: E402
+from mxl2jp import aligned, jianpu, musicxml as mx, pipeline  # noqa: E402
+from mxl2jp import transcription as tr  # noqa: E402
 from mxl2jp import validation, vector  # noqa: E402
 
 EXAMPLE = Path(__file__).resolve().parent.parent / 'examples' / 'transcription.json'
@@ -214,6 +215,103 @@ class Vector(unittest.TestCase):
         self.assertIn('--time-change', str(caught.exception))
         data = vector.parse(document(page), time_changes={1: (4, 4)})
         self.assertEqual(tr.validate(data), [])
+
+
+class AlignedComparison(unittest.TestCase):
+    def scanned(self):
+        """The example, plus the layout a B2 agent reads off a page."""
+        data = example()
+        data['layout'] = {'unit': 'fractions', 'systems': [
+            {'page': 1, 'box': [0.07, 0.08, 0.93, 0.20], 'bars': [
+                {'number': 1, 'x0': 0.08, 'music_x0': 0.20, 'x1': 0.40},
+                {'number': 2, 'x0': 0.40, 'x1': 0.65},
+                {'number': 3, 'x0': 0.65, 'x1': 0.92}]},
+            {'page': 1, 'box': [0.07, 0.30, 0.93, 0.42], 'bars': [
+                {'number': 4, 'x0': 0.08, 'x1': 0.50},
+                {'number': 5, 'x0': 0.50, 'x1': 0.92}]}]}
+        return data
+
+    def test_vector_parse_records_every_notehead(self):
+        data = vector.parse(document(synthetic_page()))
+        self.assertEqual(tr.validate(data), [])
+        self.assertEqual(aligned.layout_kind(data), 'note-aligned')
+        system = data['layout']['systems'][0]
+        self.assertEqual([b['events'] for b in system['bars']],
+                         [[115, 160, 190, 230, 265], [400]])
+        # the clip reaches past the staff, where the dynamics live
+        self.assertLess(system['box'][1], TOP - 4 * SP)
+        self.assertGreater(system['box'][3], TOP + 10 * SP)
+
+    def test_stated_metre_is_labelled_for_the_comparison(self):
+        page = synthetic_page()
+        page['chars'] = [c for c in page['chars'] if not c['c'].isdigit()]
+        data = vector.parse(document(page), time_changes={1: (4, 4)})
+        self.assertIn('未印拍号', data['bars'][0]['note'])
+
+    def test_scanned_layout_aligns_bars_not_notes(self):
+        data = self.scanned()
+        self.assertEqual(tr.validate(data), [])
+        self.assertEqual(aligned.layout_kind(data), 'bar-aligned')
+        bar, place = data['bars'][1], data['layout']['systems'][0]['bars'][1]
+        xs = aligned._positions(bar, place, (4, 4))
+        self.assertEqual(len(xs), 3)
+        self.assertTrue(all(place['x0'] < x < place['x1'] for x in xs))
+        # quarter, quarter, half: the half starts halfway through the bar
+        self.assertAlmostEqual(xs[2], (place['x0'] + place['x1']) / 2,
+                               delta=0.01)
+
+    def test_half_measured_positions_are_refused(self):
+        data = self.scanned()
+        data['layout']['systems'][0]['bars'][0]['events'] = [0.2, 0.25]
+        problems = tr.validate(data)
+        self.assertTrue(any('one increasing x per' in p for p in problems),
+                        problems)
+
+    def test_a_layout_missing_systems_makes_no_comparison(self):
+        import tempfile
+        data = self.scanned()
+        data['layout']['systems'].pop()
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(aligned.NoLayout) as caught:
+                aligned.render_aligned(data, 'nowhere.pdf',
+                                       Path(td) / 'x.staff.pdf')
+            self.assertIn('missing [4, 5]', str(caught.exception))
+            self.assertFalse((Path(td) / 'x.staff.pdf').exists())
+
+    def test_original_staff_pdf_is_written(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest('PyMuPDF not installed')
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            src = pymupdf.open()
+            page = src.new_page(width=595, height=842)
+            for top in (90, 275):       # two invented staves
+                for i in range(5):
+                    page.draw_line((48, top + i * 5), (553, top + i * 5))
+                for x in (48, 238, 387, 547):
+                    page.draw_line((x, top), (x, top + 20))
+            source = Path(td) / 'scan.pdf'
+            src.save(str(source)); src.close()
+            out = Path(td) / 'x.staff.pdf'
+            kind = aligned.render_aligned(self.scanned(), source, out)
+            self.assertEqual(kind, 'bar-aligned')
+            self.assertGreater(out.stat().st_size, 2000)
+            with pymupdf.open(str(out)) as doc:
+                text = doc[0].get_text()
+            self.assertIn('不是逐音测量的', text)   # the PDF says what it is
+
+    def test_source_and_transcription_must_describe_the_same_piece(self):
+        import tempfile
+        score = tr.to_musicxml(example())
+        data = self.scanned(); data['bars'] = data['bars'][:3]
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                pipeline.render_version(score, Path(td), 'x',
+                                        source='a.pdf', transcription=data)
+            with self.assertRaises(ValueError):
+                pipeline.render_version(score, Path(td), 'x', source='a.pdf')
 
 
 class Cli(unittest.TestCase):
