@@ -33,24 +33,40 @@ def bar_total(tokens) -> float:
     """
     import re
     total = 0.0
+    scale = 1.0
     for tok in tokens:
+        m = re.match(r'^([1-9][0-9]*)\[$', tok or '')
+        if m:
+            # jianpu-ly infers what the group fits into; mirror it exactly
+            actual = int(m.group(1))
+            i = 2
+            while i < actual:
+                i *= 2
+            normal = actual * 3 // 2 if i == actual else i // 2
+            scale = normal / actual
+            continue
+        if tok == ']':
+            scale = 1.0
+            continue
         if not tok or tok in NO_TIME or tok.startswith(('\\', '^', '_', 'Fr=', 'R*')):
             continue
         if re.match(r'^[A-Za-z]+$', tok) or re.match(r'^-?\d+=[A-G#b]+$', tok) \
-                or re.match(r'^\d+/\d+$', tok):
+                or re.match(r'^\d+/\d+$', tok) or re.match(r'^\d+=\d+$', tok) or tok.startswith('letter'):
             continue
         if tok == '-':
-            total += 1.0
+            total += 1.0 * scale
             continue
         rl = rest_length(tok)
         if rl is not None:
-            total += rl
+            total += rl * scale
+            continue
+        if not re.search(r'[0-9]', tok):
             continue
         pre = tok[0] if tok[:1] in PREFIX_BEATS else ''
         v = PREFIX_BEATS.get(pre, 1.0)
         if tok.endswith('.'):
             v *= 1.5
-        total += v
+        total += v * scale
     return round(total, 6)
 
 
