@@ -34,6 +34,24 @@ change.  Unknown fields are rejected rather than ignored: a model that
 writes ``"articulation"`` instead of ``"marks"`` should hear about it, not
 lose the marking silently.
 
+An optional ``layout`` says where the music sits in the source PDF, which
+is what lets the comparison PDF keep the original staff instead of
+re-engraving one from the same numbers (see :mod:`mxl2jp.aligned`).  B1
+fills it in exactly, in PDF points, down to every notehead.  B2 records
+what an agent can honestly read off a rendered page: each system's box and
+its barlines, as fractions of the page, with no per-note positions::
+
+    "layout": {"unit": "fractions", "systems": [
+      {"page": 1, "box": [0.07, 0.10, 0.93, 0.20], "bars": [
+        {"number": 1, "x0": 0.08, "music_x0": 0.20, "x1": 0.35},
+        {"number": 2, "x0": 0.35, "x1": 0.55}]}]}
+
+``box`` clips the whole system, so give it room above and below the staff:
+dynamics hang well below, tempo words and rehearsal letters sit above, and
+a tight box crops exactly the markings the original was kept for.
+``music_x0`` is where the first note could be, past the clef and key
+signature; without it the first bar's figures start under the clef.
+
 What the format cannot say, on purpose: multiple voices, grace notes, and
 incomplete (pickup) bars.  The downstream engraving has no honest way to
 render those yet, so the format refuses them instead of approximating.
@@ -67,7 +85,7 @@ DYNAMICS = {'p', 'pp', 'ppp', 'pppp', 'f', 'ff', 'fff', 'ffff',
             'mp', 'mf', 'sf', 'sfz', 'fp'}
 
 TOP_KEYS = {'format', 'version', 'source', 'title', 'composer', 'part',
-            'clef', 'bars', 'uncertain', 'warnings'}
+            'clef', 'bars', 'uncertain', 'warnings', 'layout'}
 BAR_KEYS = {'number', 'page', 'key', 'time', 'rehearsal', 'tempo', 'words',
             'repeat_start', 'repeat_end', 'final', 'events', 'note'}
 EVENT_KEYS = {'type', 'pitches', 'duration', 'dots', 'tuplet', 'tremolo',
@@ -154,6 +172,62 @@ def _unknown(obj: dict, allowed: set[str], where: str, problems: list[str]):
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_layout(data: dict, problems: list[str]) -> None:
+    """Layout, when present, must be usable rather than decorative."""
+    layout = data.get('layout')
+    if layout is None:
+        return
+    if not isinstance(layout, dict) or set(layout) - {'unit', 'systems'} \
+            or layout.get('unit') not in ('points', 'fractions') \
+            or not isinstance(layout.get('systems'), list) \
+            or not layout['systems']:
+        problems.append('"layout" must look like {"unit": "points"|'
+                        '"fractions", "systems": [...]}')
+        return
+    bars = {b.get('number'): b for b in data.get('bars') or []
+            if isinstance(b, dict)}
+    seen = []
+    def number(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    for si, system in enumerate(layout['systems'], 1):
+        where = f'layout system {si}'
+        if not isinstance(system, dict) or set(system) - {'page', 'box', 'bars', 'masks'} \
+                or not (_is_int(system.get('page')) and system['page'] >= 1) \
+                or not (isinstance(system.get('box'), list)
+                        and len(system['box']) == 4
+                        and all(number(v) for v in system['box'])
+                        and system['box'][0] < system['box'][2]
+                        and system['box'][1] < system['box'][3]) \
+                or not isinstance(system.get('bars'), list) or not system['bars']:
+            problems.append(f'{where}: want {{"page": 1, "box": [x0, y0, x1, y1], '
+                            f'"bars": [...]}} with a box that has area')
+            continue
+        for place in system['bars']:
+            if not isinstance(place, dict) \
+                    or set(place) - {'number', 'x0', 'x1', 'music_x0', 'events'} \
+                    or place.get('number') not in bars \
+                    or not (number(place.get('x0')) and number(place.get('x1'))
+                            and place['x0'] < place['x1']):
+                problems.append(f'{where}: each bar wants a "number" that exists '
+                                f'and barline positions "x0" < "x1"')
+                continue
+            seen.append(place['number'])
+            events = place.get('events')
+            if events is not None and (
+                    not isinstance(events, list)
+                    or len(events) != len(bars[place['number']].get('events') or [])
+                    or not all(number(x) for x in events)
+                    or list(events) != sorted(events)):
+                problems.append(
+                    f'{where} bar {place["number"]}: "events" must hold one '
+                    f'increasing x per transcribed event, or be left out '
+                    f'entirely for bar-level alignment. Half-measured '
+                    f'positions would align the wrong figures to the '
+                    f'wrong notes.')
+    if len(seen) != len(set(seen)):
+        problems.append('the layout places a bar more than once')
 
 
 def validate(data: dict) -> list[str]:
@@ -453,6 +527,7 @@ def validate(data: dict) -> list[str]:
             + (f' page {item["page"]}' if item.get('page') else '')
             + f': {item.get("what", "(no description)")}'
             + '; resolve it against the page, or pass --allow-uncertain')
+    _validate_layout(data, problems)
     return problems
 
 

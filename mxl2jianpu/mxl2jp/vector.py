@@ -689,6 +689,7 @@ def parse(data: dict, time_changes: dict[int, tuple[int, int]] | None = None,
     pending_time: tuple[int, int] | None = None
     pending_key: int | None = None
     not_carried: list[str] = []
+    layout_systems: list[dict] = []
     next_number: int | None = None
 
     for page in data['pages']:
@@ -850,6 +851,51 @@ def parse(data: dict, time_changes: dict[int, tuple[int, int]] | None = None,
 
             if groups[-1]['thick']:
                 bars[-1]['thick_end'] = True
+            # Where this system sits, for the original-staff comparison.
+            # The clip reaches well above and below the staff, because
+            # dynamics hang below and tempo and rehearsal marks sit above;
+            # a tight clip crops exactly what the original was kept for.
+            # Neighbouring systems' words reach into that band too, so the
+            # layout also lists them as masks for the renderer to blank:
+            # dynamics belong to the staff above them, everything else
+            # (bar numbers, tempo, rehearsal letters, page furniture) to
+            # the staff below, if any.
+            sp = system.sp
+            box = [max(0.0, staff['x0'] - 2 * sp),
+                   max(0.0, staff['top'] - 6 * sp),
+                   min(page['width'], staff['x1'] + 2 * sp),
+                   min(page['height'], staff['bottom'] + 7 * sp)]
+            masks = []
+            tops = [t['top'] for t in staves]
+            def owner(text, y0):
+                if text in ('p', 'pp', 'ppp', 'f', 'ff', 'fff', 'mp',
+                            'mf', 'sf', 'sfz', 'fp'):
+                    above = [i for i, t in enumerate(tops) if t < y0]
+                    return above[-1] if above else None
+                below = [i for i, t in enumerate(tops) if t > y0]
+                return below[0] if below else None
+            words = [(t['text'].strip(), t['bbox']) for t in page['texts']
+                     if t['text'].strip()
+                     and ('Text' in t['font']
+                          or not any(n in t['font']
+                                     for n in SIBELIUS_FONTS))]
+            words += [('', d['rect']) for d in page['drawings']
+                      if any(k == 're' for k, _ in d['items'])]
+            for text, (x0, y0, x1, y1) in words:
+                if owner(text, y0) == si and box[1] <= y0 and y1 <= box[3]:
+                    continue    # a word the clip would slice in half (a
+                                # date, a page header) is masked instead
+                if x1 > box[0] and x0 < box[2] and y1 > box[1] and y0 < box[3]:
+                    masks.append([round(v, 2) for v in
+                                  (x0 - 3, y0 - 3, x1 + 3, y1 + 3)])
+            layout_systems.append({
+                'page': page['number'],
+                'box': [round(v, 2) for v in box],
+                **({'masks': masks} if masks else {}),
+                'bars': [{'number': b['number'],
+                          'x0': round(b['x0'], 2), 'x1': round(b['x1'], 2),
+                          'events': [round(e['x'], 2) for e in b['events']]}
+                         for b in bars]})
             raw_bars += bars
             next_number += len(bars)
 
@@ -920,6 +966,11 @@ def parse(data: dict, time_changes: dict[int, tuple[int, int]] | None = None,
                'events': events_out}
         if bar.get('final'):
             out['final'] = True
+        if bar['number'] in time_changes:
+            # the comparison prints this beside the metre: the original
+            # staff above it shows no time signature, and the reader
+            # deserves to know the number came from a stated reading
+            out['note'] = '原稿未印拍号，按谱面核对'
         bars_out.append(out)
 
     position = {id(e): i for i, e in enumerate(ordered_events)}
@@ -938,7 +989,8 @@ def parse(data: dict, time_changes: dict[int, tuple[int, int]] | None = None,
               'source': {'kind': 'vector',
                          'file': Path(data['path']).name,
                          'creator': data['metadata'].get('creator') or ''},
-              'clef': {'sign': 'G', 'line': 2}, 'bars': bars_out}
+              'clef': {'sign': 'G', 'line': 2}, 'bars': bars_out,
+              'layout': {'unit': 'points', 'systems': layout_systems}}
     for field, value in (('title', title), ('composer', composer),
                          ('part', part)):
         if value:
