@@ -37,11 +37,23 @@ PAGE_W, PAGE_H = 595.0, 842.0          # A4 portrait
 MARGIN = 40.0
 ROW_W = PAGE_W - 2 * MARGIN
 UNDERLINES = {'eighth': 1, '16th': 2, '32nd': 3, '64th': 4}
-# PyMuPDF's built-in CJK font: no font file to ship, and the digits in it
-# are plain enough to read as jianpu figures
-FONT = 'china-s'
-DIGIT = 'tiro'      # Times: the CJK font sets Latin full-width, and a
-                    # tremolo's slashes would march across the next bar
+# The jianpu here is drawn by hand, because its x positions belong to the
+# original staff and no engraver will accept those as an instruction.  Its
+# *look* does not have to differ, though, so the numbers below are measured
+# off the jianpu-ly/LilyPond product rather than chosen: LilyPond sets the
+# figures in NimbusSans-Bold (its Helvetica), the bar numbers and the key
+# in a Century roman, and PyMuPDF's built-ins carry metric matches for
+# both, so there is still no font file to ship.
+FONT = 'china-ss'   # Songti, like LilyPond's serif CJK, not a Heiti
+DIGIT = 'hebo'      # Helvetica-Bold, the figures
+ROMAN = 'tiro'      # Times, standing in for LilyPond's Century roman
+SIZE = 12.0         # LilyPond's figures are 10.96pt in a dense line; the
+                    # original's spacing is roomier, so a touch larger
+K = SIZE / 10.96    # every measured offset scales with the figures
+CHORD_STEP = 9.93 * K
+BAR_TOP, BAR_BOT = 12.45 * K, 7.48 * K
+LINE_Y, LINE_GAP = 1.75 * K, 2.35 * K   # first underline, then each next
+FIG_W = 6.09 * K                        # one bold figure
 
 
 class NoLayout(Exception):
@@ -123,7 +135,7 @@ def _text(page, pymupdf, pos, s, size, color=(0, 0, 0)):
     def flush(run, cjk, x):
         if not run:
             return x
-        font = FONT if cjk else DIGIT
+        font = FONT if cjk else ROMAN
         page.insert_text((x, y), run, fontname=font, fontsize=size, color=color)
         return x + pymupdf.get_text_length(run, fontname=font, fontsize=size)
     for ch in s:
@@ -133,6 +145,12 @@ def _text(page, pymupdf, pos, s, size, color=(0, 0, 0)):
         else:
             x = flush(run, cjk, x); run, cjk = ch, is_cjk
     flush(run, cjk, x)
+
+
+def _width(pymupdf, s, size):
+    return sum(pymupdf.get_text_length(
+        ch, fontname=FONT if ord(ch) > 0x2E7F else ROMAN, fontsize=size)
+        for ch in s)
 
 
 def render_aligned(data: dict, source: str | Path, out: Path) -> str:
@@ -152,21 +170,25 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
     def new_page():
         page = doc.new_page(width=PAGE_W, height=PAGE_H)
         page.insert_text((PAGE_W / 2 - 8, PAGE_H - 18), str(len(doc)),
-                         fontname=DIGIT, fontsize=8, color=(.5, .5, .5))
+                         fontname=ROMAN, fontsize=8, color=(.5, .5, .5))
         return page
 
     page = new_page()
     title = data.get('title') or '简谱对照'
-    _text(page, pymupdf, (MARGIN, 58), title, 20)
-    sub = ' · '.join(x for x in (data.get('part'), data.get('composer'),
-                                 '原谱五线谱与简谱对照') if x)
-    _text(page, pymupdf, (MARGIN, 78), sub, 10.5, (.3, .3, .3))
+    # centred, serif and modest, the way LilyPond titles the other product
+    _text(page, pymupdf, ((PAGE_W - _width(pymupdf, title, 17.4)) / 2, 52),
+          title, 17.4)
+    sub = '  '.join(x for x in (data.get('part'), data.get('composer')) if x)
+    if sub:
+        _text(page, pymupdf, ((PAGE_W - _width(pymupdf, sub, 12.3)) / 2, 72),
+              sub, 12.3)
+    _text(page, pymupdf, (MARGIN, 92), '原谱五线谱与简谱对照', 9, (.3, .3, .3))
     note = ('简谱在每行原谱下方，逐音对齐原谱音符的位置；/// 为轮指，'
             '双音上下叠写。' if kind == 'note-aligned' else
             '简谱在每行原谱下方，小节线与原谱对齐；小节内的间距按时值'
             '排布，不是逐音测量的。/// 为轮指，双音上下叠写。')
-    _text(page, pymupdf, (MARGIN, 94), note, 8.5, (.35, .35, .35))
-    y = 112.0
+    _text(page, pymupdf, (MARGIN, 106), note, 8.5, (.35, .35, .35))
+    y = 122.0
 
     fifths, time = None, (4, 4)
     for system in systems:
@@ -184,8 +206,8 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
         clip &= src_page.rect
         scale = ROW_W / clip.width
         clip_h = clip.height * scale
-        row_h = clip_h + 66
-        if y + row_h > PAGE_H - 28 and y > 120:
+        row_h = clip_h + 62
+        if y + row_h > PAGE_H - 28 and y > 130:
             page = new_page()
             y = 40.0
         page.show_pdf_page(pymupdf.Rect(MARGIN, y, MARGIN + ROW_W, y + clip_h),
@@ -203,31 +225,31 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
         def X(x, clip=clip, scale=scale):
             return MARGIN + (px(x) - clip.x0) * scale
 
-        jy = y + clip_h + 38            # baseline of the main figures
+        jy = y + clip_h + 40            # baseline of the main figures
         drawn = []                      # (event, x) across the system, for arcs
         for place in system['bars']:
             bar = by_number[place['number']]
-            labels = []
+            key_label = time_label = None
             if 'key' in bar and bar['key']['fifths'] != fifths:
                 fifths = bar['key']['fifths']
-                labels.append(jp.key_line(fifths))
+                key_label = jp.key_line(fifths)
             elif fifths is None:
                 fifths = 0
             if 'time' in bar:
                 time = tuple(bar['time'])
-                labels.append(f'{time[0]}/{time[1]}')
+                time_label = time
             bx0, bx1 = X(place['x0']), X(place['x1'])
-            page.draw_line((bx0, jy - 20), (bx0, jy + 18), width=.7)
-            page.draw_line((bx1, jy - 20), (bx1, jy + 18), width=.7)
+            # LilyPond's barline spans the figures, not the whole row;
+            # chords and accents are allowed to stand above it
+            for bx in (bx0, bx1):
+                page.draw_line((bx, jy - BAR_TOP), (bx, jy + BAR_BOT),
+                               width=.95 * K)
             if bar.get('final'):
-                page.draw_line((bx1 + 3, jy - 20), (bx1 + 3, jy + 18), width=2)
-            page.insert_text((bx0 + 2, jy - 24), str(place['number']),
-                             fontname=DIGIT, fontsize=6.5, color=(.55, .55, .55))
-            if labels:
-                page.insert_text((bx0 + 16, jy - 24), '  '.join(labels),
-                                 fontname=DIGIT, fontsize=9.5)
-            if bar.get('note'):
-                _text(page, pymupdf, (bx0 + 16 + 6 * len('  '.join(labels)), jy - 24), f'（{bar["note"]}）', 7.5, (.35, .35, .35))
+                page.draw_line((bx1 + 3.5 * K, jy - BAR_TOP),
+                               (bx1 + 3.5 * K, jy + BAR_BOT), width=2.2 * K)
+            page.insert_text((bx0 + 1.5, jy - BAR_TOP - 3),
+                             str(place['number']), fontname=ROMAN,
+                             fontsize=8.7, color=(.35, .35, .35))
 
             target = tr.bar_target(time)
             xs = [X(x) for x in _positions(bar, place, time)]
@@ -238,6 +260,42 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
                 onsets.append(cursor)
                 cursor += b
             lines = [UNDERLINES.get(e['duration'], 0) for e in events]
+
+            # The key and the time signature go in the line, the way
+            # LilyPond sets them, whenever the original left room before
+            # the first note (it usually did: clef and key signature sat
+            # there).  A mid-system change can be too tight, and then the
+            # label goes above the row instead of on top of a figure —
+            # the one place the spacing really is the original's to decide.
+            want = ((pymupdf.get_text_length(key_label, fontname=ROMAN,
+                                             fontsize=13.8) + 4)
+                    if key_label else 0) + (11 if time_label else 0)
+            if want:
+                inline = xs and xs[0] - bx0 > want + 7
+                lx = bx0 + 4 if inline else bx0 + 2
+                ly = jy if inline else jy - BAR_TOP - 13
+                if key_label:
+                    page.insert_text((lx, ly), key_label, fontname=ROMAN,
+                                     fontsize=13.8 if inline else 11)
+                    lx += pymupdf.get_text_length(
+                        key_label, fontname=ROMAN,
+                        fontsize=13.8 if inline else 11) + 4
+                if time_label:
+                    if inline:      # stacked, no slash, as engraved
+                        for v, dy in ((time_label[0], -1.5 * K),
+                                      (time_label[1], 8 * K)):
+                            t = str(v)
+                            page.insert_text(
+                                (lx + (7 - pymupdf.get_text_length(
+                                    t, fontname='tibo', fontsize=10.5)) / 2,
+                                 jy + dy), t, fontname='tibo', fontsize=10.5)
+                    else:
+                        page.insert_text((lx, ly),
+                                         f'{time_label[0]}/{time_label[1]}',
+                                         fontname=ROMAN, fontsize=11)
+            if bar.get('note'):
+                _text(page, pymupdf, (bx0 + 16, jy - BAR_TOP - 3),
+                      f'（{bar["note"]}）', 7.5, (.35, .35, .35))
 
             # underlines join inside a beat, the way beams do; joining a
             # whole bar would claim a grouping the music does not have
@@ -252,9 +310,9 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
                     while (j + 1 < len(events) and lines[j + 1] >= lev
                            and onsets[j + 1] // unit == onsets[i] // unit):
                         j += 1
-                    page.draw_line((xs[i], jy + 5 + (lev - 1) * 4),
-                                   (xs[j] + 8, jy + 5 + (lev - 1) * 4),
-                                   width=1)
+                    uy = jy + LINE_Y + (lev - 1) * LINE_GAP
+                    page.draw_line((xs[i], uy), (xs[j] + FIG_W, uy),
+                                   width=.5 * K)
                     i = j + 1
 
             tuplet_open = None
@@ -264,13 +322,14 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
                 dashes = int(b) - 1 if b >= 2 and b == int(b) else 0
                 for d in range(dashes):
                     dx = x + span * (d + 1) / int(b)
-                    page.draw_line((dx, jy - 4), (dx + 9, jy - 4), width=1.1)
+                    page.draw_line((dx, jy - 3 * K), (dx + 5.5 * K, jy - 3 * K), width=1.1 * K)
                 if event.get('dots') and not dashes:
                     for d in range(event['dots']):
-                        page.draw_circle((x + 11 + d * 5, jy - 3), 1.2,
+                        page.draw_circle((x + FIG_W + 2.5 * K + d * 4 * K,
+                                          jy - 2 * K), .95 * K,
                                          fill=(0, 0, 0))
                 if event['type'] == 'rest':
-                    page.insert_text((x, jy), '0', fontname=DIGIT, fontsize=14)
+                    page.insert_text((x, jy), '0', fontname=DIGIT, fontsize=SIZE)
                 else:
                     pitches = sorted(
                         (tr.parse_pitch(p) for p in event['pitches']),
@@ -280,36 +339,45 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
                     for k, (step, alter, octave) in enumerate(pitches):
                         degree, acc, level = jp.to_jianpu(step, octave,
                                                           alter, fifths)
-                        dy = jy - (n - 1 - k) * 13
+                        dy = jy - (n - 1 - k) * CHORD_STEP
                         if acc:
-                            page.insert_text((x - 7, dy - 3), acc,
-                                             fontname=DIGIT, fontsize=9)
+                            page.insert_text((x - 6 * K, dy - 2 * K), acc,
+                                             fontname=DIGIT, fontsize=8 * K)
+                        # chords keep the full size, as LilyPond sets them
                         page.insert_text((x, dy), str(degree), fontname=DIGIT,
-                                         fontsize=14 if n == 1 else 12)
+                                         fontsize=SIZE)
+                        # octave dots hug the figure (or the lowest
+                        # underline), they do not float a row away
                         for t in range(level):
-                            page.draw_circle((x + 4, dy - 13 - t * 4), 1.1,
-                                             fill=(0, 0, 0))
+                            page.draw_circle(
+                                (x + FIG_W / 2, dy - 11.2 * K - t * 3.4 * K),
+                                1.0 * K, fill=(0, 0, 0))
                         for t in range(-level):
-                            base = dy + (11 + lines[i] * 4
-                                         if k == n - 1 else 4)
-                            page.draw_circle((x + 4, base + t * 4), 1.1,
-                                             fill=(0, 0, 0))
-                    top = jy - (n - 1) * 13
+                            base = (jy + LINE_Y + (lines[i] - 1) * LINE_GAP
+                                    + 3.6 * K if k == n - 1 and lines[i]
+                                    else dy + 4.6 * K)
+                            page.draw_circle((x + FIG_W / 2, base + t * 3.4 * K),
+                                             1.0 * K, fill=(0, 0, 0))
+                    top = jy - (n - 1) * CHORD_STEP
                     if event.get('tremolo'):
-                        page.insert_text(
-                            (x - 1, top - 16),
-                            '/' * min(int(event['tremolo']), 3),
-                            fontname=DIGIT, fontsize=8)
+                        # three short slashes at the figure's shoulder,
+                        # the shape LilyPond draws, not /// overhead
+                        for t in range(min(int(event['tremolo']), 3)):
+                            sx = x + FIG_W - .5 * K + t * 2.2 * K
+                            page.draw_line((sx, jy - 1.8 * K),
+                                           (sx + 2.6 * K, jy - 6.8 * K),
+                                           width=.55 * K)
                     if 'accent' in (event.get('marks') or []):
-                        page.insert_text((x + 1, top - 16), '>',
-                                         fontname=DIGIT, fontsize=9)
+                        page.insert_text((x + .8 * K, top - 10.5 * K), '>',
+                                         fontname=ROMAN, fontsize=7.5 * K)
                 tuplet = event.get('tuplet')
                 if tuplet and tuplet.get('position') == 'start':
                     tuplet_open = (x, tuplet['actual'])
                 elif tuplet and tuplet.get('position') == 'stop' and tuplet_open:
                     mid = (tuplet_open[0] + x) / 2
-                    page.insert_text((mid, jy - 26), str(tuplet_open[1]),
-                                     fontname=DIGIT, fontsize=8)
+                    page.insert_text((mid, jy - BAR_TOP - 3),
+                                     str(tuplet_open[1]),
+                                     fontname=ROMAN, fontsize=8.7)
                     tuplet_open = None
                 drawn.append((event, x))
 
@@ -327,9 +395,12 @@ def render_aligned(data: dict, source: str | Path, out: Path) -> str:
                 open_slur = None
             for x0, x1 in arcs:
                 shape = page.new_shape()
-                shape.draw_bezier((x0 + 4, jy + 16), (x0 + 14, jy + 25),
-                                  (x1 - 6, jy + 25), (x1 + 4, jy + 16))
-                shape.finish(width=.8)
+                depth = min(7.0, 3.5 + abs(x1 - x0) / 22)
+                shape.draw_bezier((x0 + FIG_W / 2, jy + 11 * K),
+                                  (x0 + (x1 - x0) * .25, jy + (11 + depth) * K),
+                                  (x0 + (x1 - x0) * .75, jy + (11 + depth) * K),
+                                  (x1 + FIG_W / 2, jy + 11 * K))
+                shape.finish(width=.7 * K)
                 shape.commit()
         y += row_h
 
