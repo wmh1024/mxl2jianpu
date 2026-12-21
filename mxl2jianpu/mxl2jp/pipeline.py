@@ -33,24 +33,40 @@ def bar_total(tokens) -> float:
     """
     import re
     total = 0.0
+    scale = 1.0
     for tok in tokens:
+        m = re.match(r'^([1-9][0-9]*)\[$', tok or '')
+        if m:
+            # jianpu-ly infers what the group fits into; mirror it exactly
+            actual = int(m.group(1))
+            i = 2
+            while i < actual:
+                i *= 2
+            normal = actual * 3 // 2 if i == actual else i // 2
+            scale = normal / actual
+            continue
+        if tok == ']':
+            scale = 1.0
+            continue
         if not tok or tok in NO_TIME or tok.startswith(('\\', '^', '_', 'Fr=', 'R*')):
             continue
         if re.match(r'^[A-Za-z]+$', tok) or re.match(r'^-?\d+=[A-G#b]+$', tok) \
-                or re.match(r'^\d+/\d+$', tok):
+                or re.match(r'^\d+/\d+$', tok) or re.match(r'^\d+=\d+$', tok) or tok.startswith('letter'):
             continue
         if tok == '-':
-            total += 1.0
+            total += 1.0 * scale
             continue
         rl = rest_length(tok)
         if rl is not None:
-            total += rl
+            total += rl * scale
+            continue
+        if not re.search(r'[0-9]', tok):
             continue
         pre = tok[0] if tok[:1] in PREFIX_BEATS else ''
         v = PREFIX_BEATS.get(pre, 1.0)
         if tok.endswith('.'):
             v *= 1.5
-        total += v
+        total += v * scale
     return round(total, 6)
 
 
@@ -112,17 +128,53 @@ def apply_repairs(score, plan: RepairPlan, log: list[str]) -> None:
 
 
 def render_version(score, out_dir: Path, stem: str,
-                   octaves_before: bool = True) -> dict[str, Path]:
-    """Write jianpu text, both .ly files and both PDFs into `out_dir`."""
+                   octaves_before: bool = True,
+                   outputs: str = 'both',
+                   source: str | Path | None = None,
+                   transcription: dict | None = None) -> dict[str, object]:
+    """The two products: ``<stem>.jianpu.pdf`` and ``<stem>.staff.pdf``.
+
+    The plain jianpu is always LilyPond's.  The comparison keeps the
+    original staff when the caller supplies the source PDF and a
+    transcription whose layout covers every bar (see
+    :mod:`mxl2jp.aligned`); otherwise it is jianpu-ly's ``WithStaff``
+    re-engraving, and its title says so, because a staff drawn from the
+    same numbers cannot check them.  ``compare_kind`` in the result is
+    ``note-aligned``, ``bar-aligned`` or ``re-engraved`` — report it,
+    rather than letting the reader assume the strongest kind.
+    """
+    if outputs not in ('both', 'jianpu', 'compare'):
+        raise ValueError(f'outputs must be both, jianpu or compare, got {outputs!r}')
+    if bool(source) != bool(transcription):
+        raise ValueError('--source and --transcription go together: the '
+                         'original PDF says what to clip, the layout in the '
+                         'transcription says where')
+    if transcription is not None:
+        measures = len(score.find('part').findall('measure')) \
+            if score.find('part') is not None else 0
+        if measures != len(transcription.get('bars') or []):
+            raise ValueError(
+                f'the MusicXML has {measures} bars and the transcription '
+                f'{len(transcription.get("bars") or [])}; they are not the '
+                f'same reading of the same piece, so no comparison was made')
     out_dir.mkdir(parents=True, exist_ok=True)
+    info = mx.describe(score)
+    made: dict[str, object] = {}
+
+    if outputs in ('both', 'compare') and source is not None:
+        from . import aligned
+        pdf = out_dir / f'{stem}.staff.pdf'
+        made['compare_kind'] = aligned.render_aligned(transcription, source, pdf)
+        made['staff_pdf'] = pdf
+        if outputs == 'compare':
+            return made
+
     jianpu_ly = render.find_jianpu_ly()
     lilypond = render.find_lilypond()
     if jianpu_ly is None:
         raise RuntimeError('jianpu-ly.py not found; set MXL2JP_JIANPULY')
     if lilypond is None:
         raise RuntimeError('lilypond not found; set MXL2JP_LILYPOND')
-
-    info = mx.describe(score)
     txt = jianpu.render_jianpu(
         score,
         title=info.get('title') or '',
@@ -132,35 +184,42 @@ def render_version(score, out_dir: Path, stem: str,
     )
     txt_path = out_dir / f'{stem}.jianpu.txt'
     txt_path.write_text(txt, encoding='utf-8', newline='\n')
+    made['text'] = txt_path
 
-    made: dict[str, Path] = {'text': txt_path}
-
-    for tag, with_staff in (('jianpu', False), ('staff', True)):
+    tags = []
+    if outputs in ('both', 'jianpu'):
+        tags.append(('jianpu', False))
+    if outputs in ('both', 'compare') and 'staff_pdf' not in made:
+        tags.append(('staff', True))
+        made['compare_kind'] = 're-engraved'
+    for tag, with_staff in tags:
         src = txt_path
         if with_staff:
             lines = txt.splitlines()
-            staff_lines = []
+            staff_lines, titled = [], False
             for ln in lines:
+                if ln.startswith('title='):
+                    ln += '（重排对照，非原稿）'
+                    titled = True
                 staff_lines.append(ln)
                 if ln.strip() == 'OctavesBefore':
+                    if not titled:
+                        staff_lines.insert(0, 'title=重排对照（非原稿）')
+                        titled = True
                     staff_lines.append('WithStaff')
             src = out_dir / f'{stem}.staff.txt'
             src.write_text('\n'.join(staff_lines) + '\n', encoding='utf-8', newline='\n')
-
         ly = out_dir / f'{stem}.{tag}.ly'
         ok, msg = render.run_jianpu_ly(jianpu_ly, src, ly)
         if not ok:
             raise RuntimeError(f'jianpu-ly failed for {tag}: {msg[:400]}')
         made[f'{tag}_ly'] = ly
-
         stem_pdf = out_dir / f'{stem}.{tag}'
         ok, msg = render.run_lilypond(lilypond, ly, stem_pdf)
         if not ok:
             raise RuntimeError(f'LilyPond failed for {tag}: {msg[-800:]}')
         made[f'{tag}_pdf'] = stem_pdf.with_name(stem_pdf.name + '.pdf')
-
     return made
-
 
 def diagnose_file(mxl: Path) -> tuple[list, dict]:
     return diag.diagnose(mxl)

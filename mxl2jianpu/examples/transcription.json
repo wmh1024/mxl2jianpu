@@ -1,0 +1,40 @@
+{
+  "format": "mxl2jianpu-transcription",
+  "version": 1,
+  "source": {"kind": "vision", "file": "synthetic-example", "note": "Invented for this repository; not a real piece."},
+  "title": "合成样例",
+  "part": "中阮",
+  "clef": {"sign": "G", "line": 2},
+  "bars": [
+    {"number": 1, "page": 1, "key": {"fifths": 2}, "time": [4, 4], "rehearsal": "A",
+     "tempo": {"beat": "quarter", "per_minute": 96},
+     "events": [
+       {"type": "note", "pitches": ["D4", "F#4"], "duration": "eighth", "dynamic": "mf", "marks": ["accent"]},
+       {"type": "note", "pitches": ["E4"], "duration": "eighth"},
+       {"type": "note", "pitches": ["F#4"], "duration": "eighth", "tuplet": {"actual": 3, "normal": 2, "position": "start"}},
+       {"type": "rest", "duration": "eighth", "tuplet": {"actual": 3, "normal": 2, "position": "middle"}},
+       {"type": "note", "pitches": ["A4"], "duration": "eighth", "tuplet": {"actual": 3, "normal": 2, "position": "stop"}},
+       {"type": "note", "pitches": ["B4"], "duration": "half", "tremolo": 3, "tie_start": true}
+     ]},
+    {"number": 2, "page": 1,
+     "events": [
+       {"type": "note", "pitches": ["B4"], "duration": "quarter", "tie_stop": true},
+       {"type": "note", "pitches": ["Fn4"], "duration": "quarter"},
+       {"type": "note", "pitches": ["F#4"], "duration": "half"}
+     ]},
+    {"number": 3, "page": 1, "key": {"fifths": 1}, "time": [6, 8],
+     "events": [
+       {"type": "note", "pitches": ["G4"], "duration": "quarter", "dots": 1, "slur": "start"},
+       {"type": "note", "pitches": ["A4"], "duration": "eighth"},
+       {"type": "note", "pitches": ["B4"], "duration": "eighth"},
+       {"type": "note", "pitches": ["D5"], "duration": "eighth", "slur": "stop"}
+     ]},
+    {"number": 4, "page": 1,
+     "events": [{"type": "rest", "duration": "bar"}]},
+    {"number": 5, "page": 2, "time": [3, 4], "final": true,
+     "events": [
+       {"type": "note", "pitches": ["G4"], "duration": "half", "dots": 1, "dynamic": "pp"}
+     ]}
+  ],
+  "uncertain": []
+}

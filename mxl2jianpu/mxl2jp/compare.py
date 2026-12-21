@@ -18,7 +18,7 @@ from pathlib import Path
 MARK = re.compile(r'^-?\d+=[A-Ga-g#b]{1,2}$|^-?\d+/\d+$|^\d+=\d+$')
 SKIP = {'(', ')', '~', '|', '-', '[', ']', 'NextPart', 'OnePage',
         'NoBarNums', 'NoIndent', 'WithStaff', 'RaggedLast'}
-TOKEN = re.compile(r"^(s|q|d|h)?([0-9,.'#b]+)$")
+TOKEN = re.compile(r"^(s|q|d|h)?([0-9,'#b]+(?:///)?\.?)$")
 HEADER = ('title=', 'composer=', 'instrument=', 'OctavesBefore', 'WithStaff',
           'subtitle=', 'subsubtitle=', 'poet=', 'arranger=')
 

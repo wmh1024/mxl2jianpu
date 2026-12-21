@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import musicxml as mx
-from .marks import bar_marks, marks_of
+from .marks import bar_marks, marks_of, placed_marks
 from .repair import DURATION_TABLE, dur_lookup, split_rests
 from .rests import merge_rests
 
@@ -103,6 +103,29 @@ def dashes_for(beats: float, dots: int = 0) -> list[str]:
     return ['-'] * max(0, int(round(beats - 1.0)))
 
 
+def written_beats(el) -> float:
+    """Length as printed, before a tuplet compresses it."""
+    beats = mx.TYPE_QUARTERS.get(el.findtext('type') or 'quarter', 1.0)
+    add = beats
+    for _ in range(mx.dots_of(el)):
+        add /= 2
+        beats += add
+    return beats
+
+
+def _finish_long(token: str, pref: str, beats: float) -> tuple[str, list[str]]:
+    """Dashes for a note of a beat or more.
+
+    A dotted half is ``1 - -``, not ``1. - -``: once the dashes carry the
+    whole length, a dot on the figure would count half a beat twice.
+    """
+    if pref:
+        return token, []
+    if abs(beats - round(beats)) < 1e-9:
+        token = token.rstrip('.')
+    return token, dashes_for(beats)
+
+
 def note_token(event: mx.Event, fifths: int, octaves_before: bool = True) -> tuple[str, list[str]]:
     """A full token plus any continuation dashes: (token, ['-', ...])."""
     el = event.element
@@ -113,8 +136,7 @@ def note_token(event: mx.Event, fifths: int, octaves_before: bool = True) -> tup
         el.findtext('pitch/step'), int(el.findtext('pitch/octave')),
         float(el.findtext('pitch/alter')) if el.findtext('pitch/alter') else None,
         fifths, octaves_before) + ('.' if dots else '')
-    dashes = [] if pref else dashes_for(event.duration, dots)
-    return token, dashes
+    return _finish_long(token, pref, written_beats(el))
 
 
 def chord_token(events: list[mx.Event], fifths: int,
@@ -133,11 +155,11 @@ def chord_token(events: list[mx.Event], fifths: int,
             float(alt) if alt else None, fifths, octaves_before))
     # a chord is written with one duration; take the longest tone so nothing is
     # cut short, and keep the dot only when that tone really is dotted
-    longest = max(events, key=lambda e: e.duration)
-    beats = longest.duration
+    longest = max(events, key=lambda e: written_beats(e.element))
+    beats = written_beats(longest.element)
     dotted = mx.dots_of(longest.element) > 0
-    dashes = [] if pref else dashes_for(beats, 1 if dotted else 0)
-    return pref + ''.join(figs) + ('.' if dotted else ''), dashes
+    return _finish_long(pref + ''.join(figs) + ('.' if dotted else ''),
+                        pref, beats)
 
 def rest_tokens(beats: float) -> list[str]:
     """Rests covering `beats`, written the way jianpu writes rests.
@@ -146,46 +168,49 @@ def rest_tokens(beats: float) -> list[str]:
     read ``0 -`` and a whole-bar rest reads ``0 - - -``.  Anything that does
     not land on a beat boundary is split into exact note values first, so a
     half-beat remainder becomes ``q0`` rather than being rounded away.
+
+    Whole beats come first: 3.5 beats is ``0 - - q0``, never the greedy
+    short-value split ``q0. q0. 0 -``, which no player reads as written.
     """
     out: list[str] = []
     rem = round(beats, 6)
     while rem > 1e-6:
-        # a whole number of beats is written as 0 followed by dashes; a dotted
-        # value is only used when the remainder genuinely needs it
-        whole = int(rem)
-        if whole >= 1 and abs(rem - whole) < 1e-6:
+        if abs(rem - 1.5) < 1e-6:
+            out.append('0.')
+            break
+        if rem >= 1.0:
+            whole = int(rem)
             out.append('0')
             out.extend(['-'] * (whole - 1))
-            rem = 0.0
+            rem = round(rem - whole, 6)
             continue
-        ty, dots = dur_lookup(rem)
-        if ty is not None and not DURATION_PREFIX.get(ty, ''):
-            out.append('0' + ('.' if dots else ''))
-            rem = 0.0
-            continue
-        # shorter values take a duration letter and no dash
-        chunk = None
-        for value, ty2, dots2 in DURATION_TABLE:
-            if value <= rem + 1e-9 and DURATION_PREFIX.get(ty2, ''):
-                chunk = (value, ty2, dots2)
+        # under one beat: the largest writable short value that fits
+        for value, ty, dots in DURATION_TABLE:
+            if value <= rem + 1e-9 and DURATION_PREFIX.get(ty, ''):
+                out.append(DURATION_PREFIX[ty] + '0' + ('.' if dots else ''))
+                rem = round(rem - value, 6)
                 break
-        if chunk is None:
-            # only a beat-or-longer value is left
-            chunk = (rem, None, 0)
-        value, ty2, dots2 = chunk
-        if ty2 is None:
-            whole = int(round(value))
-            out.append('0')
-            out.extend(['-'] * max(0, whole - 1))
         else:
-            out.append(DURATION_PREFIX.get(ty2, '') + '0' + ('.' if dots2 else ''))
-        rem = round(rem - value, 6)
+            if rem >= 0.0625 - 1e-9:
+                out.append('h0')
+                rem = round(rem - 0.0625, 6)
+            else:
+                # a scrap shorter than a 64th (tuplet residue) cannot be
+                # written; dropping it beats inventing a whole beat
+                break
     return out
 
 
 def rest_token(beats: float) -> str:
     ty, dots = dur_lookup(beats)
     return DURATION_PREFIX.get(ty or '', '') + '0' + ('.' if dots else '')
+
+
+def _with_tremolo(tok: str) -> str:
+    """Attach jianpu-ly's tremolo spelling, before a trailing dot."""
+    if '///' in tok:
+        return tok
+    return tok[:-1] + '///.' if tok.endswith('.') else tok + '///'
 
 
 @dataclass
@@ -199,6 +224,106 @@ class BarTokens:
     def target(self) -> float:
         """Nominal length of the bar in quarter notes."""
         return self.time[0] * 4.0 / self.time[1]
+
+
+def _tuplet_of(el) -> tuple[int, int] | None:
+    tm = el.find('time-modification')
+    if tm is None:
+        return None
+    try:
+        return int(tm.findtext('actual-notes')), int(tm.findtext('normal-notes'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _sequential_tokens(bar, fifths: int, placed, octaves_before: bool) -> list[str]:
+    """A single-voice bar written in order, rests and tuplets included.
+
+    The general path below rebuilds rests from the gaps between notes, which
+    is what an OMR export needs and exactly what a tuplet cannot survive: a
+    triplet rest is a third of a beat of silence, and no rest spelling
+    covers a third of a beat outside the tuplet brackets.
+    """
+    groups: list[tuple[float, list]] = []
+    for e in bar.events:
+        if mx.is_grace(e.element):
+            continue
+        onset = round(e.onset, 6)
+        if groups and groups[-1][0] == onset and not e.rest \
+                and not groups[-1][1][0].rest:
+            groups[-1][1].append(e)
+        else:
+            groups.append((onset, [e]))
+    cursor = 0.0
+    for onset, group in groups:
+        if onset < cursor - 1e-6:
+            raise ValueError(
+                f'bar {bar.number}: a tuplet bar with overlapping voices '
+                f'cannot be engraved on one line; flatten it first, or '
+                f'transcribe the voices separately')
+        cursor = round(onset + group[0].duration, 6)
+
+    tuplets = [_tuplet_of(g[0].element) for _, g in groups]
+    tokens: list[str] = []
+    cursor = 0.0
+    pending = list(placed)
+    for i, (onset, group) in enumerate(groups):
+        if onset > cursor + 1e-6:
+            tokens.extend(rest_tokens(round(onset - cursor, 6)))
+        while pending and pending[0][0] <= onset + 1e-6:
+            tokens.append(pending.pop(0)[1])
+        tuplet = tuplets[i]
+        if tuplet and (i == 0 or tuplets[i - 1] != tuplet
+                       or _tuplet_boundary(group[0].element) == 'start'):
+            if tuplet[1] != _jianpu_normal(tuplet[0]):
+                raise ValueError(
+                    f'bar {bar.number}: a {tuplet[0]}:{tuplet[1]} tuplet '
+                    f'cannot be engraved; jianpu-ly reads {tuplet[0]} as '
+                    f'{tuplet[0]}:{_jianpu_normal(tuplet[0])}')
+            tokens.append(f'{tuplet[0]}[')
+        if group[0].rest:
+            el = group[0].element
+            if el.find('rest') is not None and el.find('rest').get('measure') == 'yes':
+                tokens.extend(rest_tokens(bar.target))
+            else:
+                tokens.extend(rest_tokens(written_beats(el)))
+        else:
+            if len(group) > 1:
+                tok, dashes = chord_token(group, fifths, octaves_before)
+            else:
+                tok, dashes = note_token(group[0], fifths, octaves_before)
+            group_marks = [marks_of(e.element) for e in group]
+            if any(m.tremolo for m in group_marks):
+                tok = _with_tremolo(tok)
+            tokens.extend(group_marks[0].tokens_start())
+            tokens.append(tok)
+            tokens.extend(group_marks[0].extras())
+            tokens.extend(dashes)
+            tokens.extend(group_marks[0].tokens_end())
+        if tuplet and (i + 1 == len(groups) or tuplets[i + 1] != tuplet
+                       or _tuplet_boundary(group[0].element) == 'stop'):
+            tokens.append(']')
+        cursor = round(onset + group[0].duration, 6)
+    while pending:
+        tokens.append(pending.pop(0)[1])
+    if cursor < bar.target - 1e-6:
+        tokens.extend(rest_tokens(round(bar.target - cursor, 6)))
+    return tokens
+
+
+def _tuplet_boundary(el) -> str | None:
+    for notations in el.findall('notations'):
+        tuplet = notations.find('tuplet')
+        if tuplet is not None:
+            return tuplet.get('type')
+    return None
+
+
+def _jianpu_normal(actual: int) -> int:
+    i = 2
+    while i < actual:
+        i *= 2
+    return actual * 3 // 2 if i == actual else i // 2
 
 
 def bars_to_jianpu(score, octaves_before: bool = True) -> list[BarTokens]:
@@ -226,11 +351,20 @@ def bars_to_jianpu(score, octaves_before: bool = True) -> list[BarTokens]:
             head.append(bm.rehearsal)
         if bm.tempo:
             head.append(bm.tempo)
-        head.extend(bm.words)
-        head.extend(bm.wedges)
-        head.extend(bm.dynamics)
         if bm.repeat_start:
             head.append('R{')
+        placed = placed_marks(measure, bar.divisions)
+
+        # a bar with a tuplet keeps its written order; see _sequential_tokens
+        if any(_tuplet_of(e.element) for e in bar.events):
+            tokens = head + _sequential_tokens(bar, fifths, placed,
+                                               octaves_before)
+            if bm.repeat_end:
+                tokens.append('}')
+            if bm.final:
+                tokens.append(r'\bar "|."')
+            out.append(BarTokens(bar.number, fifths, bar.time, tokens))
+            continue
 
         # group simultaneous events so they become one chord token; an event
         # that starts inside a still-sounding note is folded into it, which
@@ -246,26 +380,37 @@ def bars_to_jianpu(score, octaves_before: bool = True) -> list[BarTokens]:
 
         tokens: list[str] = list(head)
         cursor = 0.0
+        pending = list(placed)
         for onset in sorted(starts):
             group = starts[onset]
 
-            # silence before this onset
+            # marks written during the silence come before the rest that
+            # fills it; marks written at this onset come after it
+            while pending and pending[0][0] < onset - 1e-6:
+                tokens.append(pending.pop(0)[1])
             if onset > cursor + 1e-6:
                 tokens.extend(rest_tokens(round(onset - cursor, 6)))
                 cursor = onset
+            while pending and pending[0][0] <= onset + 1e-6:
+                tokens.append(pending.pop(0)[1])
 
             if len(group) > 1:
                 tok, dashes = chord_token(group, fifths, octaves_before)
-                marks = marks_of(group[0].element)
             else:
                 tok, dashes = note_token(group[0], fifths, octaves_before)
-                marks = marks_of(group[0].element)
+            group_marks = [marks_of(e.element) for e in group]
+            marks = group_marks[0]
+            if any(m.tremolo for m in group_marks):
+                tok = _with_tremolo(tok)
 
             # a note starting inside a still-sounding one is a chord tone of it
             if onset < cursor - 1e-6 and tokens and not _is_rest_token(tokens[-1]):
                 prev = tokens[-1]
                 pref, body = _split_prefix(prev)
                 extra_pref, extra_body = _split_prefix(tok)
+                # jianpu-ly strips only the first '///' in a token
+                if '///' in body:
+                    extra_body = extra_body.replace('///', '', 1)
                 dots = '.' if body.endswith('.') else ''
                 tokens[-1] = pref + body.rstrip('.') + extra_body.rstrip('.') + dots
                 continue
@@ -280,6 +425,8 @@ def bars_to_jianpu(score, octaves_before: bool = True) -> list[BarTokens]:
             tokens.extend(marks.tokens_end())
             cursor = round(onset + group[0].duration, 6)
 
+        while pending:
+            tokens.append(pending.pop(0)[1])
         # a bar's trailing silence still has to be written, or the bar comes up
         # short and jianpu-ly's own bar check fails on the next one
         if cursor < bar.target - 1e-6:

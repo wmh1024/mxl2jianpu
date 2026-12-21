@@ -389,6 +389,20 @@ def uniform_divisions(score: ET.Element, divisions: int = 96) -> list[str]:
 
     # gap elements still use each bar's own divisions, so convert them first
     gaps = _rescale_gaps(part, divisions)
+    # a whole-bar rest has no <type> to recompute from, and its length is the
+    # bar's, not a whole note's; remember it before the grid changes
+    measure_rests = []
+    current = 1
+    for measure in measures:
+        for a in measure.findall('attributes'):
+            d = a.find('divisions')
+            if d is not None:
+                current = int(d.text)
+        for note in measure.findall('note'):
+            rest = note.find('rest')
+            if rest is not None and rest.get('measure') == 'yes':
+                measure_rests.append(
+                    (note, int(note.findtext('duration') or 0) / current))
 
     first = measures[0]
     attrs = first.find('attributes')
@@ -408,6 +422,8 @@ def uniform_divisions(score: ET.Element, divisions: int = 96) -> list[str]:
             if existing is not None:
                 a.remove(existing)
 
+    for note, beats in measure_rests:
+        note.find('duration').text = str(int(round(beats * divisions)))
     changed = 0
     for note in part.iter('note'):
         if mx.is_grace(note):

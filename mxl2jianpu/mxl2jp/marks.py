@@ -48,6 +48,7 @@ class NoteMarks:
     slur_stop: bool = False
     tie_start: bool = False
     tie_stop: bool = False
+    tremolo: bool = False
 
     def tokens_start(self) -> list[str]:
         """Tokens that go before the note."""
@@ -102,6 +103,13 @@ def marks_of(note: ET.Element) -> NoteMarks:
                 m.slur_start = True
             elif s.get('type') == 'stop':
                 m.slur_stop = True
+        # jianpu-ly spells every tremolo '///', so the MusicXML slash
+        # count and the single/start/stop distinction collapse into one
+        # mark; a start/stop pair marks both notes rather than dropping
+        # the second one silently.
+        for orn in notations.findall('ornaments'):
+            if orn.find('tremolo') is not None:
+                m.tremolo = True
     for t in note.findall('tie'):
         if t.get('type') == 'start':
             m.tie_start = True
@@ -173,7 +181,10 @@ def bar_marks(measure: ET.Element) -> BarMarks:
             elif repeat.get('direction') == 'backward':
                 out.repeat_end = True
         style = barline.findtext('bar-style')
-        if style in ('light-heavy', 'final'):
+        # a backward repeat is also drawn light-heavy; only a plain one
+        # means the piece ends here
+        if style in ('light-heavy', 'final') and not (
+                repeat is not None and repeat.get('direction') == 'backward'):
             out.final = True
 
     out.wedges = [w for w in out.wedges if w]
@@ -188,3 +199,45 @@ def _rehearsal_token(text: str) -> str:
     if cleaned[0].isdigit():
         return 'letter' + cleaned
     return 'letter' + cleaned.upper()
+
+
+def placed_marks(measure: ET.Element, divisions: int) -> list[tuple[float, str]]:
+    """Dynamics, wedges and words with the onset they were written at.
+
+    A dynamic halfway through a bar belongs halfway through the bar.  The
+    onset comes from walking the measure's own cursor, so it stays correct
+    whatever order the exporter wrote the elements in.
+    """
+    out: list[tuple[float, str]] = []
+    cursor = 0.0
+    for child in measure:
+        if child.tag == 'note':
+            if not mx.is_chord(child) and not mx.is_grace(child):
+                cursor = round(cursor + mx.beats_from_divisions(child, divisions), 6)
+        elif child.tag == 'backup':
+            cursor = round(cursor - int(child.findtext('duration') or 0) / divisions, 6)
+        elif child.tag == 'forward':
+            cursor = round(cursor + int(child.findtext('duration') or 0) / divisions, 6)
+        elif child.tag == 'direction':
+            offset = child.findtext('offset')
+            at = round(cursor + (int(offset) / divisions if offset else 0.0), 6)
+            for dt in child.findall('direction-type'):
+                dyn = dt.find('dynamics')
+                if dyn is not None:
+                    for el in dyn:
+                        if el.tag in DYNAMIC:
+                            out.append((at, '\\' + el.tag))
+                words = dt.find('words')
+                if words is not None and (words.text or '').strip():
+                    text = words.text.strip().replace('"', "'")
+                    place = child.get('placement', 'above')
+                    out.append((at, f'_{chr(34)}{text}{chr(34)}'
+                                if place == 'below'
+                                else f'^{chr(34)}{text}{chr(34)}'))
+                wedge = dt.find('wedge')
+                if wedge is not None:
+                    tok = {'crescendo': r'\<', 'diminuendo': r'\>',
+                           'stop': r'\!'}.get(wedge.get('type'))
+                    if tok:
+                        out.append((at, tok))
+    return sorted(out, key=lambda item: item[0])

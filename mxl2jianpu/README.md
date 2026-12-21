@@ -1,23 +1,33 @@
 # mxl2jianpu
 
-把 OCR 出来的 MusicXML 变成**简谱 PDF** 和**简谱+五线谱对照 PDF**，并在转换前用**多模态模型对照印刷谱**把 OCR 的错误找出来。
+把一份五线谱变成**简谱 PDF** 和**简谱+五线谱对照 PDF**。三种输入，同一条后段：
 
-面向的场景：拿到一份扫描谱（PDF）和它的 OMR 识别结果（`.mxl` / `.musicxml`）。
-识别结果看着像谱，但小节经常对不上，直接转换只会得到一份错谱。
-这个工具先诊断、再按需修复、然后渲染，最后和上一版逐小节比对、把改动标红。
+- **A · OCR**：扫描谱 PDF 加 Audiveris 等的 `.mxl`。识别结果看着像谱，但小节经常
+  对不上，所以工具先诊断、再按证据修复，最后和上一版逐小节比对、把改动标红。
+- **B1 · 矢量解析**：Sibelius 直接导出的 PDF。音符头是字体字形，符干横梁是画出来的线，
+  谱线说明音高在哪儿，所以这里是测量，不是识别。
+- **B2 · 看图转录**：扫描 PDF 或图片。多模态模型逐个系统裁剪、逐小节写进转录 JSON，
+  工具校验后再转 MusicXML。
+
+B1 和 B2 写同一种转录 JSON、过同一套校验，然后和 A 汇合。怎么选路线见仓库根 README，
+完整流程见 `.agents/skills/mxl2jianpu/SKILL.md`；这一页是工具参考。
 
 ## 这个工具假定你有视觉能力
 
-流程的枢纽是「把 PDF 渲染成图片、逐小节与 OCR 结果对照」。所以：
+B2 靠看图读音，A 靠看图核对 OCR，B1 也要看标题栏、隐藏的拍号和最后的成品。所以：
 
 - **必须有能读图的模型。** 纯文本模型跑这个流程，只会产出看起来合理、实际错误的谱子。
-- **印刷谱是唯一权威。** OCR 结果不是待改进的草稿，而是待核对的证据。
+- **印刷谱是唯一权威。** OCR 结果、矢量解析和模型转录都不是待改进的草稿，而是待核对的证据。
 
-工具在机制上限制了「私自修改」：任何对 OCR 的改动都必须带 `--evidence`，
-写明第几页、看到什么。没有证据的改动会被拒绝执行，并写进 `changes.json`。
+工具在机制上限制了「私自修改」：对 OCR 的改动、B1 补的隐藏拍号都必须带 `--evidence`，
+写明第几页、看到什么。没有证据的改动会被拒绝执行，证据会写进 `changes.json`。
 
 | 命令 | 作用 |
 |---|---|
+| `probe` | 判断 PDF 是矢量还是扫描，并推荐路线 |
+| `vector` | B1：按字形坐标解析 Sibelius 矢量 PDF |
+| `transcribe` | B2：校验转录 JSON 并转 MusicXML |
+| `check` | 单独跑逐小节时值门槛 |
 | `pages` | 把印刷谱每页渲染成图片，供模型查看 |
 | `crop` | 放大裁剪某页的某个区域 |
 | `diagnose` | 列出 OCR 的缺陷 |
@@ -32,7 +42,7 @@
 | [LilyPond](https://lilypond.org/) 2.24+ | 排版成 PDF | `$MXL2JP_LILYPOND` → `PATH` → WinGet / Program Files |
 | [jianpu-ly](https://github.com/ssb22/jianpu-ly) | 简谱预处理 | 已内置于 `vendor/` |
 | Python 3.10+ | 运行本工具 | — |
-| `pymupdf` 或 `pypdfium2` | 渲染页面图片给模型看 | `pip install pymupdf` |
+| `pymupdf` | B1 读矢量坐标，也渲染页面图片给模型看 | `pip install pymupdf`（只渲染图片时 `pypdfium2` 也行） |
 
 ```powershell
 python mxl2jianpu/run.py tools     # 确认 lilypond 和 jianpu-ly 都找到了
@@ -48,7 +58,126 @@ $env:PYTHONPATH = "<repo>/mxl2jianpu"
 python mxl2jianpu/run.py tools
 ```
 
-## 流程
+## 先判断输入：`probe`
+
+```powershell
+python mxl2jianpu/run.py probe score.pdf          # 加 --json 给脚本用
+```
+
+它看的是文件里实际有什么，不是文件名和 producer：谱线是不是画出来的线、音符是不是
+音乐字体的字形、图片占了页面多大。扫描的 Sibelius 打印稿元数据里照样写 Sibelius，
+但结论会是 `scanned`。
+
+| 结论 | 意思 | 路线 |
+|---|---|---|
+| `vector-sibelius` | 有谱线，字形在 Sibelius 音乐字体里 | B1 |
+| `vector-other` | 有谱线，字形是别的制谱软件的字体 | 先要源文件的 MusicXML；要不到按扫描谱 |
+| `vector-outlines` | 有谱线，但字形已转成轮廓，没有字体信息 | 同上 |
+| `scanned` | 每页基本是一张大图 | A 或 B2 |
+| `unknown` | 什么都不像 | 渲染一页看清楚再说 |
+
+## B1：`vector`
+
+```powershell
+python mxl2jianpu/run.py vector score.pdf -o work/score.musicxml `
+    --json work/score.json --title 曲名 --composer 作曲 --part 乐器
+```
+
+几何全部以谱线间距为单位测，所以谱表大小无所谓。解析器会读五线谱和系统、小节线组、
+印刷小节号（拿它和自己数的小节交叉核对）、高音谱号、系统开头的调号、双小节线后的
+系统内转调、系统末尾的提示调号与提示拍号、印刷拍号、三类音符头、符干、1–4 道横梁、
+单旗、附点、八分到二分休止、临时变音记号、和弦、轮指、重音、力度，以及系统内的连线和
+延音线。标题、作曲、乐器名由你从谱面读了传进来；文本层里标题和页眉混在一起，猜不得。
+
+**范围是窄的，而且是故意窄的。** 验证过的只有一份谱子：单声部、高音谱表、Sibelius
+Helsinki，186 小节逐事件对过，音高、时值、附点、休止、轮指零差异。超出这个范围，
+解析器带着页码和系统号停下来，而不是近似：
+
+| 会拒绝 | 原因 |
+|---|---|
+| MuseScore / Finale / Dorico / LilyPond 的字体 | 字形布局不是验证过的那一套 |
+| 钢琴大谱表、多谱表系统、多声部迹象 | 声部分配要靠判断，坐标给不出来 |
+| 低音谱号、谱号变化 | 没验证过 |
+| 倚音、提示音符、连音括号、反复小节线、还原记号式调号取消 | 同上 |
+| 不认识的音乐字形、没有音头的符干、印刷小节号和计数对不上 | 说明谱面有解析器没见过的写法 |
+
+速度标记、排练号、渐强渐弱会数出来并警告「没带过来」，指法、歌词和普通文字也不带。
+Opus 共用 Sibelius 的字形布局，所以允许，但会提醒你抽查；降号和还原号沿用同一布局，
+验证谱里没有这两类字形，用到时也会提醒。
+
+### 隐藏的拍号
+
+Sibelius 允许隐藏拍号，验证谱第 141 小节回到 4/4 就没印。解析器**不会**从小节长度
+反推——它让那 46 个小节一起校验失败，把问题摆出来。看过谱面的人这样陈述：
+
+```powershell
+python mxl2jianpu/run.py vector score.pdf -o work/score.musicxml `
+    --time-change 141=4/4 `
+    --evidence "time-signature=141=3=A' 段落从这里开始，每小节四拍，6/8 到 140 结束；原谱没印 4/4"
+```
+
+`--key-change BAR=FIFTHS` 同理。少了证据命令直接拒绝，证据会写进输出旁边的
+`changes.json`。校验失败时 `--json` 仍然会写出（方便你查），MusicXML 不会。
+
+## B2：转录 JSON 和 `transcribe`
+
+```powershell
+python mxl2jianpu/run.py transcribe work/score.json --check-only   # 每做完一个系统跑一次
+python mxl2jianpu/run.py transcribe work/score.json -o work/score.musicxml
+```
+
+格式故意做得很小，因为它是给模型手写的。完整样例在 `examples/transcription.json`
+（现编的五小节，不是真曲子），骨架是这样：
+
+```json
+{
+  "format": "mxl2jianpu-transcription", "version": 1,
+  "title": "…", "composer": "…", "part": "…",
+  "bars": [
+    {"number": 1, "page": 1, "key": {"fifths": 2}, "time": [4, 4],
+     "events": [
+       {"type": "note", "pitches": ["D4", "F#4"], "duration": "eighth"},
+       {"type": "rest", "duration": "eighth"},
+       {"type": "note", "pitches": ["A4"], "duration": "half",
+        "dots": 1, "tremolo": 3}
+     ]}
+  ],
+  "uncertain": [{"bar": 12, "page": 1, "what": "第二个音可能是 E4 或 F4"}]
+}
+```
+
+几条约定，写错了校验会直接说：
+
+- 音高写**实际发声音高**，按谱面拼写（`F#4`、`Bb3`、`Fn4`）。和弦是同一个事件里的
+  多个音高。要不要印变音记号由转换器按调号和本小节前文推导，你不用管。
+- `key` 和 `time` 写在第一小节，之后只在变化处再写。小节号必须连续。
+- 时值用 `whole` / `half` / `quarter` / `eighth` / `16th` / `32nd` / `64th`，
+  整小节休止用 `bar`。附点是 `dots`，连音是 `tuplet`（组内休止照写），
+  另外还有 `tremolo`、`marks`、`dynamic`、`fingering`、`slur`、`tie_start` / `tie_stop`。
+  小节上可以带 `rehearsal`、`tempo`、`words`、`repeat_start` / `repeat_end`、`final`。
+- **未知字段直接报错。** 把 `marks` 写成 `articulation` 应该听到抱怨，而不是悄悄丢掉记号。
+- `uncertain` 默认拦下转换。看不清就标，写明候选；要继续得显式传 `--allow-uncertain`，
+  命令仍会把未定处打印出来。
+
+格式说不了多声部、倚音和不完整的弱起小节，因为下游排版还没有诚实的办法渲染它们。
+遇到这些，A 会把声部折成和弦音，其余要人来决定。
+
+## 硬门槛：每个小节必须加满
+
+`vector`、`transcribe`、`convert`、`build` 都会自己跑逐小节校验，`check` 可以单独跑：
+
+```powershell
+python mxl2jianpu/run.py check work/score.musicxml
+```
+
+时值用精确分数算，所以三连音小节要么加满要么没加满，没有容差可以藏。过不了就不写
+MusicXML、也不排版，错的小节逐条列出；整段差同样的拍数时，输出会直说这多半是拍号变了
+而输入没说。**不要补休止符凑数**——那只是让校验闭嘴，谱子照样是错的。
+
+这道门槛只证明算术。把 E 读成 F、漏一个升号、整体高一个八度，小节照样加得满，
+所以 B2 必须把成品五线谱和原谱逐个系统对一遍，那是这条路唯一的音高检查。
+
+## 路线 A 的流程
 
 ### 1. 先看谱
 
@@ -129,10 +258,25 @@ python mxl2jianpu/run.py repair score.mxl -o fixed.musicxml `
 ### 5. 渲染
 
 ```powershell
-python mxl2jianpu/run.py convert fixed.musicxml -o out --stem 曲名
+python mxl2jianpu/run.py convert fixed.musicxml -o out --stem 曲名 `
+    --source score.pdf --transcription work/score.json
 ```
 
-得到 `曲名.jianpu.pdf`（纯简谱）和 `曲名.staff.pdf`（加 `WithStaff` 的对照版）。
+默认一次出两个产物：`曲名.jianpu.pdf`（纯简谱）和 `曲名.staff.pdf`（对照版），
+`--outputs jianpu|compare` 可以只要一个，`build` 同理。
+
+对照版能做到哪一等，取决于输入路线量到了什么，命令会把 `compare_kind` 打出来：
+
+| `compare_kind` | 什么时候 | 对照版里是什么 |
+|---|---|---|
+| `note-aligned` | B1，`layout` 里有每个音符的位置 | 原谱整行裁切，简谱逐音写在音符下面 |
+| `bar-aligned` | B2 记录了系统框和小节线（页面分数坐标） | 原谱整行裁切，小节线对齐，小节内按时值排 |
+| `re-engraved` | 没给 `--source`，或路线 A 只有 MusicXML | `WithStaff` 重排的五线谱，标题注明「非原稿」 |
+
+`layout` 的写法在 `mxl2jp/transcription.py` 开头。两个要点：系统的 `box` 要在谱表
+上下留足余量（力度在下面很远，速度和排练号在上面），第一小节给 `music_x0` 标出
+谱号调号之后音乐真正开始的地方。版面没覆盖全部小节、或某个小节的 `events` 个数
+和转录对不上，工具都会拒绝——半测量的坐标会把数字对到错误的音上。
 
 ### 6. 出对比版
 
@@ -205,7 +349,12 @@ python scripts\debug_bar.py "q,63 q0. q0. 0 -"
 
 ```
 mxl2jianpu/
+├── examples/       转录格式的合成样例
+├── tests/          合成几何与合成音乐的测试，不含真实乐谱
 ├── mxl2jp/
+│   ├── vector.py      B1：PDF 几何提取、probe、Sibelius 矢量解析
+│   ├── transcription.py  B1/B2 共用的转录格式、校验与 MusicXML 转换
+│   ├── validation.py  MusicXML 的逐小节时值门槛
 │   ├── musicxml.py    解析 .mxl/.musicxml，遍历小节
 │   ├── diagnose.py    OMR 缺陷诊断
 │   ├── repair.py      各类修复
